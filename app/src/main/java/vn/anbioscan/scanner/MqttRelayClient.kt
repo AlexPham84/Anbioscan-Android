@@ -43,24 +43,24 @@ class MqttRelayClient(
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 stopHeartbeat()
-                onDisconnected(t.message ?: "Lỗi kết nối mạng")
+                onDisconnected("Chưa kết nối")
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 stopHeartbeat()
-                onDisconnected("Đã ngắt kết nối")
+                onDisconnected("Chưa kết nối")
             }
         })
     }
 
-    fun publishScan(id: Int, answer: String) {
-        val json = """{"type":"scan","id":$id,"answer":"$answer","ts":${System.currentTimeMillis()}}"""
-        publish("bioscan11/v2/$roomCode/scan", json)
+    fun publishHello() {
+        val json = """{"type":"phone_hello","ts":${System.currentTimeMillis()}}"""
+        publish("bioscan11/v2/$roomCode/to_tv", json)
     }
 
-    fun publishCommand(action: String) {
-        val json = """{"type":"cmd","action":"$action","ts":${System.currentTimeMillis()}}"""
-        publish("bioscan11/v2/$roomCode/scan", json)
+    fun publishScan(id: Int, answer: String) {
+        val json = """{"type":"scan","id":$id,"answer":"$answer","ts":${System.currentTimeMillis()}}"""
+        publish("bioscan11/v2/$roomCode/to_tv", json)
     }
 
     private fun publish(topic: String, payload: String) {
@@ -107,8 +107,9 @@ class MqttRelayClient(
             if (pos + len > data.size) break
             val type = header ushr 4
             if (type == 2) { // CONNACK
-                webSocket.send(buildSubscribePacket("bioscan11/v2/$roomCode/tv"))
+                webSocket.send(buildSubscribePacket("bioscan11/v2/$roomCode/to_phone"))
                 startHeartbeat()
+                publishHello()
                 onConnected()
             } else if (type == 3) { // PUBLISH
                 val tLen = ((data[pos].toInt() and 0xFF) shl 8) or (data[pos + 1].toInt() and 0xFF)

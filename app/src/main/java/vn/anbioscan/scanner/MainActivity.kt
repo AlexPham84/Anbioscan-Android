@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.util.Size
 import android.view.MotionEvent
+import android.view.View
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -26,11 +27,17 @@ class MainActivity : AppCompatActivity() {
     private val detector = ArUcoDetector()
     private val cameraExecutor = Executors.newSingleThreadExecutor()
     private val tone = ToneGenerator(AudioManager.STREAM_MUSIC, 75)
-    private val qrReader = MultiFormatReader()
+    private val qrReader = MultiFormatReader().apply {
+        setHints(mapOf(DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE)))
+    }
 
     private var camera: Camera? = null
-    private var torchOn = false
-    private var qrPairingMode = false
+    @Volatile private var activeRoom: String = ""
+    @Volatile private var connectingRoom: String = ""
+    @Volatile private var isConnected: Boolean = false
+    @Volatile private var qrCooldownUntilMs: Long = 0L
+    private var frameCounter: Int = 0
+    private var lastQrAttemptMs: Long = 0L
     private val lastSentMap = HashMap<String, Long>()
 
     private lateinit var mqtt: MqttRelayClient
@@ -50,38 +57,42 @@ class MainActivity : AppCompatActivity() {
 
         mqtt = MqttRelayClient(
             onConnected = {
+                isConnected = true
+                activeRoom = connectingRoom
                 runOnUiThread {
-                    binding.tvConnStatus.text = "Đã kết nối TV"
+                    binding.tvRoomCode.text = activeRoom
+                    binding.tvRoomCode.visibility = View.VISIBLE
+                    binding.tvConnStatus.text = "Đã kết nối"
                     binding.tvConnStatus.setTextColor(0xFF34D399.toInt())
                 }
             },
-            onDisconnected = { msg ->
+            onDisconnected = { _ ->
+                isConnected = false
                 runOnUiThread {
-                    binding.tvConnStatus.text = msg
+                    binding.tvConnStatus.text = "Chưa kết nối"
                     binding.tvConnStatus.setTextColor(0xFFFBBF24.toInt())
+                    if (activeRoom.isEmpty()) {
+                        binding.tvRoomCode.visibility = View.GONE
+                    }
                 }
             },
-            onMessage = { _, _ -> }
+            onMessage = { _, payload ->
+                if (payload.contains("\"session_end\"") || payload.contains("\"disconnect\"")) {
+                    isConnected = false
+                    activeRoom = ""
+                    connectingRoom = ""
+                    qrCooldownUntilMs = System.currentTimeMillis() + 3000L
+                    mqtt.disconnect()
+                    runOnUiThread {
+                        binding.tvRoomCode.text = ""
+                        binding.tvRoomCode.visibility = View.GONE
+                        binding.tvConnStatus.text = "Chưa kết nối"
+                        binding.tvConnStatus.setTextColor(0xFFFBBF24.toInt())
+                        binding.overlayView.updateDetections(emptyList(), 1, 1)
+                    }
+                }
+            }
         )
-
-        binding.btnConnect.setOnClickListener {
-            val code = binding.etRoomCode.text.toString().trim().uppercase()
-            if (code.isNotEmpty()) mqtt.connect(code)
-        }
-        binding.btnScanQr.setOnClickListener {
-            qrPairingMode = !qrPairingMode
-            binding.btnScanQr.text = if (qrPairingMode) "Hủy QR" else "Quét QR"
-            binding.tvScanStats.text = if (qrPairingMode) "Đưa camera vào mã QR trên TV..." else "Sẵn sàng quét thẻ"
-        }
-        binding.btnZoom1.setOnClickListener { camera?.cameraControl?.setZoomRatio(1.0f) }
-        binding.btnZoom2.setOnClickListener { camera?.cameraControl?.setZoomRatio(2.0f) }
-        binding.btnTorch.setOnClickListener {
-            torchOn = !torchOn
-            camera?.cameraControl?.enableTorch(torchOn)
-        }
-        binding.btnRemotePrev.setOnClickListener { mqtt.publishCommand("prev") }
-        binding.btnRemoteReveal.setOnClickListener { mqtt.publishCommand("reveal") }
-        binding.btnRemoteNext.setOnClickListener { mqtt.publishCommand("next") }
 
         // Tap preview to focus
         binding.previewView.setOnTouchListener { _, ev ->
@@ -125,6 +136,48 @@ class MainActivity : AppCompatActivity() {
         }, ContextCompat.getMainExecutor(this))
     }
 
+    private fun extractRoomFromQr(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return ""
+        val byUri = try { Uri.parse(trimmed).getQueryParameter("scan") } catch (_: Exception) { null }
+        val candidate = when {
+            !byUri.isNullOrBlank() -> byUri
+            trimmed.contains("scan=") -> trimmed.substringAfter("scan=").substringBefore("&")
+            trimmed.matches(Regex("^[A-Za-z0-9_-]{4,16}$")) -> trimmed
+            else -> ""
+        }
+        return candidate.trim().uppercase()
+    }
+
+    private fun tryAutoPairFromQr(yBytes: ByteArray, w: Int, h: Int): Boolean {
+        val now = System.currentTimeMillis()
+        if (now < qrCooldownUntilMs || now - lastQrAttemptMs < 200L) return false
+        lastQrAttemptMs = now
+        return try {
+            val src = PlanarYUVLuminanceSource(yBytes, w, h, 0, 0, w, h, false)
+            val res = qrReader.decodeWithState(BinaryBitmap(HybridBinarizer(src)))
+            val room = extractRoomFromQr(res.text ?: "")
+            if (room.isNotEmpty() && (room != activeRoom || !isConnected)) {
+                connectingRoom = room
+                runOnUiThread {
+                    binding.tvRoomCode.text = room
+                    binding.tvRoomCode.visibility = View.VISIBLE
+                    binding.tvConnStatus.text = "Đang kết nối..."
+                    binding.tvConnStatus.setTextColor(0xFFFBBF24.toInt())
+                    tone.startTone(ToneGenerator.TONE_PROP_BEEP, 120)
+                }
+                mqtt.connect(room)
+                true
+            } else {
+                false
+            }
+        } catch (_: Exception) {
+            false
+        } finally {
+            qrReader.reset()
+        }
+    }
+
     private fun processFrame(image: ImageProxy) {
         try {
             val plane = image.planes[0]
@@ -143,25 +196,14 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            if (qrPairingMode) {
-                val intY = IntArray(w * h) { i -> yBytes[i].toInt() and 0xFF }
-                val src = RGBLuminanceSource(w, h, intY)
-                try {
-                    val res = qrReader.decodeWithState(BinaryBitmap(HybridBinarizer(src)))
-                    val raw = res.text ?: ""
-                    val room = Uri.parse(raw).getQueryParameter("scan")
-                        ?: raw.substringAfter("scan=", "").substringBefore("&").ifEmpty { raw.trim() }
-                    if (room.isNotEmpty()) {
-                        qrPairingMode = false
-                        runOnUiThread {
-                            binding.btnScanQr.text = "Quét QR"
-                            binding.etRoomCode.setText(room.uppercase())
-                            mqtt.connect(room)
-                            tone.startTone(ToneGenerator.TONE_PROP_BEEP, 120)
-                        }
-                    }
-                } catch (_: Exception) {}
+            frameCounter++
+
+            if (!isConnected) {
+                if (tryAutoPairFromQr(yBytes, w, h)) return
+                binding.overlayView.updateDetections(emptyList(), w, h)
                 return
+            } else if (frameCounter % 10 == 0) {
+                if (tryAutoPairFromQr(yBytes, w, h)) return
             }
 
             val rot = image.imageInfo.rotationDegrees
@@ -177,11 +219,6 @@ class MainActivity : AppCompatActivity() {
                     lastSentMap[key] = now
                     mqtt.publishScan(c.id, c.answer)
                     tone.startTone(ToneGenerator.TONE_PROP_BEEP, 60)
-                }
-            }
-            if (found.isNotEmpty()) {
-                runOnUiThread {
-                    binding.tvScanStats.text = "Nhận ${found.size} thẻ: " + found.joinToString(" ") { "#%03d:%s".format(it.id, it.answer) }
                 }
             }
         } finally {
