@@ -1,0 +1,166 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:background="#0F172A">
+
+    <!-- Top Room & Status Bar -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="12dp"
+        android:background="#1E293B">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:gravity="center_vertical">
+            <TextView
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="Anbioscan"
+                android:textColor="#FFFFFF"
+                android:textSize="17sp"
+                android:textStyle="bold" />
+            <TextView
+                android:id="@+id/tvConnStatus"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Chưa kết nối TV"
+                android:textColor="#FBBF24"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:layout_marginTop="8dp"
+            android:gravity="center_vertical">
+            <EditText
+                android:id="@+id/etRoomCode"
+                android:layout_width="0dp"
+                android:layout_height="40dp"
+                android:layout_weight="1"
+                android:hint="Mã phòng (VD: BIO123)"
+                android:inputType="textCapCharacters"
+                android:textColor="#FFFFFF"
+                android:textColorHint="#94A3B8"
+                android:background="#0F172A"
+                android:paddingHorizontal="10dp"
+                android:textStyle="bold"
+                android:textSize="14sp" />
+            <Button
+                android:id="@+id/btnScanQr"
+                android:layout_width="wrap_content"
+                android:layout_height="40dp"
+                android:layout_marginStart="6dp"
+                android:text="Quét QR"
+                android:textSize="12sp" />
+            <Button
+                android:id="@+id/btnConnect"
+                android:layout_width="wrap_content"
+                android:layout_height="40dp"
+                android:layout_marginStart="6dp"
+                android:text="Kết nối"
+                android:textSize="12sp" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <!-- Camera Preview + Overlay -->
+    <FrameLayout
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1">
+
+        <androidx.camera.view.PreviewView
+            android:id="@+id/previewView"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent" />
+
+        <vn.anbioscan.scanner.OverlayView
+            android:id="@+id/overlayView"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent" />
+
+        <!-- Floating Camera Controls (Zoom + Torch) -->
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="top|end"
+            android:layout_margin="12dp"
+            android:orientation="horizontal"
+            android:background="#AA0F172A"
+            android:padding="4dp">
+            <Button
+                android:id="@+id/btnZoom1"
+                android:layout_width="46dp"
+                android:layout_height="36dp"
+                android:text="1x"
+                android:textSize="11sp" />
+            <Button
+                android:id="@+id/btnZoom2"
+                android:layout_width="46dp"
+                android:layout_height="36dp"
+                android:text="2x"
+                android:textSize="11sp" />
+            <Button
+                android:id="@+id/btnTorch"
+                android:layout_width="wrap_content"
+                android:layout_height="36dp"
+                android:text="Đèn"
+                android:textSize="11sp" />
+        </LinearLayout>
+
+        <TextView
+            android:id="@+id/tvScanStats"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="bottom|start"
+            android:layout_margin="12dp"
+            android:background="#CC0F172A"
+            android:paddingHorizontal="10dp"
+            android:paddingVertical="5dp"
+            android:text="Sẵn sàng quét thẻ"
+            android:textColor="#34D399"
+            android:textSize="13sp"
+            android:textStyle="bold" />
+    </FrameLayout>
+
+    <!-- Bottom Remote TV Controls -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:padding="10dp"
+        android:background="#1E293B"
+        android:gravity="center">
+        <Button
+            android:id="@+id/btnRemotePrev"
+            android:layout_width="0dp"
+            android:layout_height="44dp"
+            android:layout_weight="1"
+            android:text="← Câu trước"
+            android:textSize="12sp" />
+        <Button
+            android:id="@+id/btnRemoteReveal"
+            android:layout_width="0dp"
+            android:layout_height="44dp"
+            android:layout_weight="1"
+            android:layout_marginHorizontal="6dp"
+            android:text="Đáp án"
+            android:textSize="12sp" />
+        <Button
+            android:id="@+id/btnRemoteNext"
+            android:layout_width="0dp"
+            android:layout_height="44dp"
+            android:layout_weight="1"
+            android:text="Câu tiếp →"
+            android:textSize="12sp" />
+    </LinearLayout>
+</LinearLayout>
