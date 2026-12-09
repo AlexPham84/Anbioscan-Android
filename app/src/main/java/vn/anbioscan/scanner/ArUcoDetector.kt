@@ -22,6 +22,12 @@ class ArUcoDetector {
     private val lookup5 = HashMap<Int, LookupEntry>(4096)
     private val lookup4 = HashMap<Int, LookupEntry>(256)
 
+    // Reusable work buffers to avoid per-frame GC stalls
+    private var integBuf = IntArray(0)
+    private var binBuf = ByteArray(0)
+    private var visitedBuf = ByteArray(0)
+    private var stackBuf = IntArray(0)
+
     init {
         MarkerDictionaries.CODES_999.forEachIndexed { idx, baseCode ->
             val id = idx + 1
@@ -39,6 +45,15 @@ class ArUcoDetector {
                 g = rotCCW(g, 4)
             }
         }
+    }
+
+    private fun ensureBuffers(w: Int, h: Int) {
+        val pixels = w * h
+        val integSize = (w + 1) * (h + 1)
+        if (integBuf.size < integSize) integBuf = IntArray(integSize)
+        if (binBuf.size < pixels) binBuf = ByteArray(pixels)
+        if (visitedBuf.size < pixels) visitedBuf = ByteArray(pixels)
+        if (stackBuf.size < pixels) stackBuf = IntArray(pixels)
     }
 
     private fun codeToGrid(code: Int, n: Int): IntArray {
@@ -111,48 +126,71 @@ class ArUcoDetector {
         doubleArrayOf(1.10, 0.2),  doubleArrayOf(1.10, 0.5),  doubleArrayOf(1.10, 0.8)
     )
 
-    fun detect(gray: ByteArray, w: Int, h: Int, adaptiveBias: Int = 9): List<DetectedCard> {
-        val iw = w + 1
-        val integ = IntArray(iw * (h + 1))
-        for (y in 0 until h) {
+    /**
+     * Fast hybrid detector:
+     * - Runs adaptive threshold + blob finding on 2x downscaled upright image (small, sw x sh)
+     * - Samples sharp 7x7 / 6x6 cells directly from full-res raw sensor buffer (rawY, rawW x rawH)
+     */
+    fun detectHybrid(
+        small: ByteArray,
+        sw: Int,
+        sh: Int,
+        rawY: ByteArray,
+        rawW: Int,
+        rawH: Int,
+        rotDeg: Int,
+        scale: Int = 2,
+        adaptiveBias: Int = 7
+    ): List<DetectedCard> {
+        ensureBuffers(sw, sh)
+        val iw = sw + 1
+        val integ = integBuf
+        val bin = binBuf
+        val visited = visitedBuf
+        val stack = stackBuf
+        val totalPixels = sw * sh
+
+        // Clear top row of integral image
+        for (x in 0..sw) integ[x] = 0
+        for (y in 0 until sh) {
             var rowSum = 0
-            val yOff = y * w
+            val yOff = y * sw
             val iOff = (y + 1) * iw
             val pOff = y * iw
-            for (x in 0 until w) {
-                rowSum += (gray[yOff + x].toInt() and 0xFF)
+            integ[iOff] = 0
+            for (x in 0 until sw) {
+                rowSum += (small[yOff + x].toInt() and 0xFF)
                 integ[iOff + x + 1] = integ[pOff + x + 1] + rowSum
             }
         }
 
-        val rad = max(7, min(22, min(w, h) / 28))
-        val bin = ByteArray(w * h)
-        for (y in 0 until h) {
+        // Large adaptive window so close-up cards with thick borders never hollow out
+        val rad = max(12, min(48, min(sw, sh) / 7))
+        for (y in 0 until sh) {
             val y1 = max(0, y - rad)
-            val y2 = min(h - 1, y + rad)
+            val y2 = min(sh - 1, y + rad)
             val r1 = y1 * iw
             val r2 = (y2 + 1) * iw
-            val yOff = y * w
-            for (x in 0 until w) {
+            val yOff = y * sw
+            for (x in 0 until sw) {
                 val x1 = max(0, x - rad)
-                val x2 = min(w - 1, x + rad)
+                val x2 = min(sw - 1, x + rad)
                 val area = (x2 - x1 + 1) * (y2 - y1 + 1)
                 val sum = integ[r2 + x2 + 1] - integ[r1 + x2 + 1] - integ[r2 + x1] + integ[r1 + x1]
-                val pix = gray[yOff + x].toInt() and 0xFF
-                if (pix * area < sum - adaptiveBias * area) bin[yOff + x] = 1
+                val pix = small[yOff + x].toInt() and 0xFF
+                bin[yOff + x] = if (pix * area < sum - adaptiveBias * area) 1 else 0
+                visited[yOff + x] = 0
             }
         }
 
-        val visited = ByteArray(w * h)
-        val stack = IntArray(w * h)
-        val minSide = max(14, (min(w, h) * 0.022).toInt())
-        val maxSide = (min(w, h) * 0.90).toInt()
+        val minSide = max(10, (min(sw, sh) * 0.028).toInt())
+        val maxSide = (min(sw, sh) * 0.94).toInt()
         val results = ArrayList<DetectedCard>()
         val seenIds = HashSet<Int>()
 
-        for (y in 1 until h - 1 step 2) {
-            for (x in 1 until w - 1 step 2) {
-                val start = y * w + x
+        for (y in 1 until sh - 1 step 2) {
+            for (x in 1 until sw - 1 step 2) {
+                val start = y * sw + x
                 if (bin[start].toInt() == 0 || visited[start].toInt() != 0) continue
 
                 var sp = 0
@@ -160,12 +198,12 @@ class ArUcoDetector {
                 visited[start] = 1
                 var minX = x; var maxX = x; var minY = y; var maxY = y
                 var count = 0
-                val borderPts = ArrayList<Point2f>(256)
+                val borderPts = ArrayList<Point2f>(128)
 
                 while (sp > 0) {
                     val idx = stack[--sp]
-                    val cy = idx / w
-                    val cx = idx - cy * w
+                    val cy = idx / sw
+                    val cx = idx - cy * sw
                     count++
                     if (cx < minX) minX = cx
                     if (cx > maxX) maxX = cx
@@ -179,20 +217,20 @@ class ArUcoDetector {
                             if (visited[n].toInt() == 0) { visited[n] = 1; stack[sp++] = n }
                         } else isEdge = true
                     }
-                    if (cx < w - 1) {
+                    if (cx < sw - 1) {
                         val n = idx + 1
                         if (bin[n].toInt() != 0) {
                             if (visited[n].toInt() == 0) { visited[n] = 1; stack[sp++] = n }
                         } else isEdge = true
                     }
                     if (cy > 0) {
-                        val n = idx - w
+                        val n = idx - sw
                         if (bin[n].toInt() != 0) {
                             if (visited[n].toInt() == 0) { visited[n] = 1; stack[sp++] = n }
                         } else isEdge = true
                     }
-                    if (cy < h - 1) {
-                        val n = idx + w
+                    if (cy < sh - 1) {
+                        val n = idx + sw
                         if (bin[n].toInt() != 0) {
                             if (visited[n].toInt() == 0) { visited[n] = 1; stack[sp++] = n }
                         } else isEdge = true
@@ -206,8 +244,8 @@ class ArUcoDetector {
                 val bh = maxY - minY + 1
                 if (bw < minSide || bh < minSide || bw > maxSide || bh > maxSide) continue
                 val ratio = bw.toFloat() / bh.toFloat()
-                if (ratio < 0.48f || ratio > 2.1f) continue
-                if (count < bw * bh * 0.25f || borderPts.size < 16) continue
+                if (ratio < 0.45f || ratio > 2.2f) continue
+                if (count < bw * bh * 0.12f || borderPts.size < 12) continue
 
                 var tl: Point2f? = null; var tr: Point2f? = null
                 var br: Point2f? = null; var bl: Point2f? = null
@@ -225,27 +263,42 @@ class ArUcoDetector {
                 val quad = listOf(tl, tr, br, bl)
                 val H = computeHomography(quad) ?: continue
 
-                fun samplePatch(u: Double, v: Double): Double {
+                fun sampleFullRes(u: Double, v: Double): Double {
                     val hw = H[6] * u + H[7] * v + H[8]
-                    val px = ((H[0] * u + H[1] * v + H[2]) / hw).roundToInt()
-                    val py = ((H[3] * u + H[4] * v + H[5]) / hw).roundToInt()
-                    if (px < 1 || px >= w - 1 || py < 1 || py >= h - 1) return -1.0
+                    val ox = ((H[0] * u + H[1] * v + H[2]) / hw * scale).roundToInt()
+                    val oy = ((H[3] * u + H[4] * v + H[5]) / hw * scale).roundToInt()
+                    val rx: Int
+                    val ry: Int
+                    when (rotDeg) {
+                        90 -> { rx = oy; ry = rawH - 1 - ox }
+                        180 -> { rx = rawW - 1 - ox; ry = rawH - 1 - oy }
+                        270 -> { rx = rawW - 1 - oy; ry = ox }
+                        else -> { rx = ox; ry = oy }
+                    }
+                    if (rx < 1 || rx >= rawW - 1 || ry < 1 || ry >= rawH - 1) return -1.0
                     var s = 0
                     for (dy in -1..1) {
-                        val rowOff = (py + dy) * w
-                        s += (gray[rowOff + px - 1].toInt() and 0xFF) +
-                             (gray[rowOff + px].toInt() and 0xFF) +
-                             (gray[rowOff + px + 1].toInt() and 0xFF)
+                        val rowOff = (ry + dy) * rawW
+                        s += (rawY[rowOff + rx - 1].toInt() and 0xFF) +
+                             (rawY[rowOff + rx].toInt() and 0xFF) +
+                             (rawY[rowOff + rx + 1].toInt() and 0xFF)
                     }
                     return s / 9.0
                 }
 
-                fun tryGrid(gridN: Int, map: HashMap<Int, LookupEntry>, minW: Int, maxW: Int, allow1Bit: Boolean): DetectedCard? {
+                fun tryGrid(
+                    gridN: Int,
+                    map: HashMap<Int, LookupEntry>,
+                    minW: Int,
+                    maxW: Int,
+                    allow1Bit: Boolean,
+                    borderTolerance: Int
+                ): DetectedCard? {
                     val cells = DoubleArray(gridN * gridN)
                     var minV = 255.0; var maxV = 0.0
                     for (r in 0 until gridN) {
                         for (c in 0 until gridN) {
-                            val v = samplePatch((c + 0.5) / gridN, (r + 0.5) / gridN)
+                            val v = sampleFullRes((c + 0.5) / gridN, (r + 0.5) / gridN)
                             if (v < 0) return null
                             cells[r * gridN + c] = v
                             if (v < minV) minV = v
@@ -253,7 +306,7 @@ class ArUcoDetector {
                         }
                     }
                     val contrast = maxV - minV
-                    if (contrast < 36.0) return null
+                    if (contrast < 26.0) return null
                     val thresh = (minV + maxV) * 0.5
 
                     val expBorder = gridN * 4 - 4
@@ -263,27 +316,27 @@ class ArUcoDetector {
                             if (r == 0 || r == gridN - 1 || c == 0 || c == gridN - 1) {
                                 val v = cells[r * gridN + c]
                                 borderSum += v
-                                if (v < thresh - contrast * 0.08) borderBlack++
+                                if (v < thresh) borderBlack++
                             }
                         }
                     }
-                    if (borderBlack < expBorder) return null
+                    if (borderBlack < expBorder - borderTolerance) return null
                     val borderMean = borderSum / expBorder
 
                     var qzWhite = 0; var qzSum = 0.0; var qzValid = 0
                     for (qc in qzCoords) {
-                        val v = samplePatch(qc[0], qc[1])
+                        val v = sampleFullRes(qc[0], qc[1])
                         if (v >= 0) {
                             qzValid++
                             qzSum += v
                             if (v > thresh) qzWhite++
                         }
                     }
-                    if (qzValid < 10 || qzWhite < qzValid - 1) return null
-                    if ((qzSum / qzValid) - borderMean < 34.0) return null
+                    if (qzValid < 8 || qzWhite < qzValid - 3) return null
+                    if ((qzSum / qzValid) - borderMean < 22.0) return null
 
                     var bits = 0; var ambiguous = 0; var whiteInner = 0
-                    val marginBand = contrast * 0.12
+                    val marginBand = contrast * 0.10
                     for (r in 1..gridN - 2) {
                         for (c in 1..gridN - 2) {
                             val v = cells[r * gridN + c]
@@ -293,7 +346,7 @@ class ArUcoDetector {
                             bits = (bits shl 1) or isW
                         }
                     }
-                    if (ambiguous > 2 || whiteInner < minW - 1 || whiteInner > maxW + 1) return null
+                    if (ambiguous > 4 || whiteInner < minW - 1 || whiteInner > maxW + 1) return null
 
                     var hit = map[bits]
                     var dist = 0
@@ -312,7 +365,7 @@ class ArUcoDetector {
                     return DetectedCard(hit.id, hit.answer, quad, contrast.toInt(), dist)
                 }
 
-                val matched = tryGrid(7, lookup5, 9, 16, true) ?: tryGrid(6, lookup4, 5, 11, false)
+                val matched = tryGrid(7, lookup5, 9, 16, true, 1) ?: tryGrid(6, lookup4, 5, 11, false, 0)
                 if (matched != null && seenIds.add(matched.id)) {
                     results.add(matched)
                 }

@@ -17,6 +17,7 @@ import androidx.camera.core.*
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.content.ContextCompat
 import com.google.zxing.*
+import com.google.zxing.common.GlobalHistogramBinarizer
 import com.google.zxing.common.HybridBinarizer
 import vn.anbioscan.scanner.databinding.ActivityMainBinding
 import java.util.concurrent.Executors
@@ -28,17 +29,28 @@ class MainActivity : AppCompatActivity() {
     private val cameraExecutor = Executors.newSingleThreadExecutor()
     private val tone = ToneGenerator(AudioManager.STREAM_MUSIC, 75)
     private val qrReader = MultiFormatReader().apply {
-        setHints(mapOf(DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE)))
+        setHints(
+            mapOf(
+                DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
+                DecodeHintType.TRY_HARDER to true
+            )
+        )
     }
 
     private var camera: Camera? = null
     @Volatile private var activeRoom: String = ""
     @Volatile private var connectingRoom: String = ""
     @Volatile private var isConnected: Boolean = false
+    @Volatile private var isConnecting: Boolean = false
+    @Volatile private var connectStartedMs: Long = 0L
     @Volatile private var qrCooldownUntilMs: Long = 0L
     private var frameCounter: Int = 0
     private var lastQrAttemptMs: Long = 0L
     private val lastSentMap = HashMap<String, Long>()
+
+    // Reusable frame buffers
+    private var yBuf = ByteArray(0)
+    private var smallBuf = ByteArray(0)
 
     private lateinit var mqtt: MqttRelayClient
 
@@ -57,6 +69,7 @@ class MainActivity : AppCompatActivity() {
 
         mqtt = MqttRelayClient(
             onConnected = {
+                isConnecting = false
                 isConnected = true
                 activeRoom = connectingRoom
                 runOnUiThread {
@@ -67,6 +80,7 @@ class MainActivity : AppCompatActivity() {
                 }
             },
             onDisconnected = { _ ->
+                isConnecting = false
                 isConnected = false
                 runOnUiThread {
                     binding.tvConnStatus.text = "Chưa kết nối"
@@ -78,6 +92,7 @@ class MainActivity : AppCompatActivity() {
             },
             onMessage = { _, payload ->
                 if (payload.contains("\"session_end\"") || payload.contains("\"disconnect\"")) {
+                    isConnecting = false
                     isConnected = false
                     activeRoom = ""
                     connectingRoom = ""
@@ -149,33 +164,123 @@ class MainActivity : AppCompatActivity() {
         return candidate.trim().uppercase()
     }
 
-    private fun tryAutoPairFromQr(yBytes: ByteArray, w: Int, h: Int): Boolean {
-        val now = System.currentTimeMillis()
-        if (now < qrCooldownUntilMs || now - lastQrAttemptMs < 200L) return false
-        lastQrAttemptMs = now
-        return try {
-            val src = PlanarYUVLuminanceSource(yBytes, w, h, 0, 0, w, h, false)
-            val res = qrReader.decodeWithState(BinaryBitmap(HybridBinarizer(src)))
-            val room = extractRoomFromQr(res.text ?: "")
-            if (room.isNotEmpty() && (room != activeRoom || !isConnected)) {
-                connectingRoom = room
-                runOnUiThread {
-                    binding.tvRoomCode.text = room
-                    binding.tvRoomCode.visibility = View.VISIBLE
-                    binding.tvConnStatus.text = "Đang kết nối..."
-                    binding.tvConnStatus.setTextColor(0xFFFBBF24.toInt())
-                    tone.startTone(ToneGenerator.TONE_PROP_BEEP, 120)
-                }
-                mqtt.connect(room)
-                true
-            } else {
-                false
-            }
+    private fun decodeQrFromLuminance(data: ByteArray, w: Int, h: Int): String? {
+        val src = PlanarYUVLuminanceSource(data, w, h, 0, 0, w, h, false)
+        try {
+            return qrReader.decodeWithState(BinaryBitmap(HybridBinarizer(src))).text
         } catch (_: Exception) {
-            false
         } finally {
             qrReader.reset()
         }
+        // Fallback: GlobalHistogramBinarizer excels on close-up large QR codes & LCD screens
+        try {
+            return qrReader.decodeWithState(BinaryBitmap(GlobalHistogramBinarizer(src))).text
+        } catch (_: Exception) {
+        } finally {
+            qrReader.reset()
+        }
+        return null
+    }
+
+    private fun tryAutoPairFromQr(
+        small: ByteArray,
+        sw: Int,
+        sh: Int,
+        rawY: ByteArray,
+        rawW: Int,
+        rawH: Int,
+        alsoTryFullRes: Boolean
+    ): Boolean {
+        val now = System.currentTimeMillis()
+        if (now < qrCooldownUntilMs || now - lastQrAttemptMs < 60L) return false
+        lastQrAttemptMs = now
+
+        val text = decodeQrFromLuminance(small, sw, sh)
+            ?: if (alsoTryFullRes) decodeQrFromLuminance(rawY, rawW, rawH) else null
+
+        if (text != null) {
+            val room = extractRoomFromQr(text)
+            if (room.isEmpty()) return false
+            // Guard: never re-trigger connect while already connecting or connected to the same room
+            if (isConnected && room == activeRoom) return false
+            if (isConnecting && room == connectingRoom && (now - connectStartedMs < 6000L)) return true
+
+            isConnecting = true
+            connectStartedMs = now
+            connectingRoom = room
+            runOnUiThread {
+                binding.tvRoomCode.text = room
+                binding.tvRoomCode.visibility = View.VISIBLE
+                binding.tvConnStatus.text = "Đang kết nối..."
+                binding.tvConnStatus.setTextColor(0xFFFBBF24.toInt())
+                tone.startTone(ToneGenerator.TONE_PROP_BEEP, 120)
+            }
+            mqtt.connect(room)
+            return true
+        }
+        return false
+    }
+
+    /**
+     * Single-pass 2x downsample + upright rotation (4x fewer pixels than full-res rotation).
+     */
+    private fun downsampleAndRotate2x(
+        rawY: ByteArray,
+        w: Int,
+        h: Int,
+        rotDeg: Int
+    ): Triple<ByteArray, Int, Int> {
+        val hw = w / 2
+        val hh = h / 2
+        val sw = if (rotDeg == 90 || rotDeg == 270) hh else hw
+        val sh = if (rotDeg == 90 || rotDeg == 270) hw else hh
+        val need = sw * sh
+        if (smallBuf.size < need) smallBuf = ByteArray(need)
+        val out = smallBuf
+
+        when (rotDeg) {
+            90 -> {
+                for (sy in 0 until sh) {
+                    val rx = sy * 2
+                    val outRow = sy * sw
+                    for (sx in 0 until sw) {
+                        val ry = (hh - 1 - sx) * 2
+                        out[outRow + sx] = rawY[ry * w + rx]
+                    }
+                }
+            }
+            270 -> {
+                for (sy in 0 until sh) {
+                    val rx = (hw - 1 - sy) * 2
+                    val outRow = sy * sw
+                    for (sx in 0 until sw) {
+                        val ry = sx * 2
+                        out[outRow + sx] = rawY[ry * w + rx]
+                    }
+                }
+            }
+            180 -> {
+                for (sy in 0 until sh) {
+                    val ry = (hh - 1 - sy) * 2
+                    val rawRow = ry * w
+                    val outRow = sy * sw
+                    for (sx in 0 until sw) {
+                        val rx = (hw - 1 - sx) * 2
+                        out[outRow + sx] = rawY[rawRow + rx]
+                    }
+                }
+            }
+            else -> {
+                for (sy in 0 until sh) {
+                    val rawRow = (sy * 2) * w
+                    val outRow = sy * sw
+                    for (sx in 0 until sw) {
+                        out[outRow + sx] = rawY[rawRow + sx * 2]
+                    }
+                }
+            }
+        }
+        return Triple(out, sw, sh)
     }
 
     private fun processFrame(image: ImageProxy) {
@@ -185,9 +290,11 @@ class MainActivity : AppCompatActivity() {
             val h = image.height
             val rowStride = plane.rowStride
             val buf = plane.buffer
-            val yBytes = ByteArray(w * h)
+            val total = w * h
+            if (yBuf.size < total) yBuf = ByteArray(total)
+            val yBytes = yBuf
             if (rowStride == w) {
-                buf.get(yBytes)
+                buf.get(yBytes, 0, total)
             } else {
                 val row = ByteArray(rowStride)
                 for (r in 0 until h) {
@@ -197,25 +304,27 @@ class MainActivity : AppCompatActivity() {
             }
 
             frameCounter++
+            val rot = image.imageInfo.rotationDegrees
+            val (small, sw, sh) = downsampleAndRotate2x(yBytes, w, h, rot)
 
             if (!isConnected) {
-                if (tryAutoPairFromQr(yBytes, w, h)) return
-                binding.overlayView.updateDetections(emptyList(), w, h)
+                if (tryAutoPairFromQr(small, sw, sh, yBytes, w, h, (frameCounter and 1) == 1)) return
+                binding.overlayView.updateDetections(emptyList(), sw, sh)
                 return
-            } else if (frameCounter % 10 == 0) {
-                if (tryAutoPairFromQr(yBytes, w, h)) return
+            } else if (frameCounter % 12 == 0) {
+                if (tryAutoPairFromQr(small, sw, sh, yBytes, w, h, false)) return
             }
 
-            val rot = image.imageInfo.rotationDegrees
-            val (scanBytes, sw, sh) = rotateGrayIfNeeded(yBytes, w, h, rot)
-            val found = detector.detect(scanBytes, sw, sh, 9)
+            // Alternate adaptive bias (7 / 4) for both crisp paper cards and backlit LCD screens
+            val bias = if ((frameCounter and 1) == 0) 7 else 4
+            val found = detector.detectHybrid(small, sw, sh, yBytes, w, h, rot, 2, bias)
             binding.overlayView.updateDetections(found, sw, sh)
 
             val now = System.currentTimeMillis()
             for (c in found) {
                 val key = "${c.id}_${c.answer}"
                 val prev = lastSentMap[key] ?: 0L
-                if (now - prev > 1500L) {
+                if (now - prev > 1200L) {
                     lastSentMap[key] = now
                     mqtt.publishScan(c.id, c.answer)
                     tone.startTone(ToneGenerator.TONE_PROP_BEEP, 60)
@@ -224,23 +333,6 @@ class MainActivity : AppCompatActivity() {
         } finally {
             image.close()
         }
-    }
-
-    private fun rotateGrayIfNeeded(src: ByteArray, w: Int, h: Int, deg: Int): Triple<ByteArray, Int, Int> {
-        if (deg == 0) return Triple(src, w, h)
-        if (deg == 90) {
-            val out = ByteArray(w * h)
-            for (y in 0 until h) for (x in 0 until w) out[x * h + (h - 1 - y)] = src[y * w + x]
-            return Triple(out, h, w)
-        }
-        if (deg == 270) {
-            val out = ByteArray(w * h)
-            for (y in 0 until h) for (x in 0 until w) out[(w - 1 - x) * h + y] = src[y * w + x]
-            return Triple(out, h, w)
-        }
-        val out = ByteArray(w * h)
-        for (i in src.indices) out[src.size - 1 - i] = src[i]
-        return Triple(out, w, h)
     }
 
     override fun onDestroy() {

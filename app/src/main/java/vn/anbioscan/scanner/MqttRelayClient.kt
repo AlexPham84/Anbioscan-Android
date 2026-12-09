@@ -16,8 +16,8 @@ class MqttRelayClient(
         .pingInterval(20, TimeUnit.SECONDS)
         .build()
 
-    private var ws: WebSocket? = null
-    private var roomCode: String = ""
+    @Volatile private var ws: WebSocket? = null
+    @Volatile private var roomCode: String = ""
     private var packetId = 1
     private var heartbeat: ScheduledExecutorService? = null
 
@@ -33,21 +33,27 @@ class MqttRelayClient(
 
         ws = client.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (webSocket !== ws) return
                 val clientId = "abs_apk_${System.currentTimeMillis() % 100000}"
                 webSocket.send(buildConnectPacket(clientId))
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                if (webSocket !== ws) return
                 parseIncomingPackets(bytes.toByteArray(), webSocket)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (webSocket !== ws) return
                 stopHeartbeat()
+                ws = null
                 onDisconnected("Chưa kết nối")
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (webSocket !== ws) return
                 stopHeartbeat()
+                ws = null
                 onDisconnected("Chưa kết nối")
             }
         })
@@ -75,8 +81,9 @@ class MqttRelayClient(
 
     fun disconnect() {
         stopHeartbeat()
-        ws?.close(1000, "bye")
+        val old = ws
         ws = null
+        old?.close(1000, "bye")
     }
 
     private fun startHeartbeat() {
