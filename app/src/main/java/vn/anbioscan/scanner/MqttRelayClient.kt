@@ -5,6 +5,7 @@ import okio.ByteString
 import okio.ByteString.Companion.toByteString
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.*
+import java.util.concurrent.atomic.AtomicInteger
 
 class MqttRelayClient(
     private val onConnected: () -> Unit,
@@ -16,15 +17,23 @@ class MqttRelayClient(
         .pingInterval(20, TimeUnit.SECONDS)
         .build()
 
+    private val connSeq = AtomicInteger(0)
     @Volatile private var ws: WebSocket? = null
     @Volatile private var roomCode: String = ""
     private var packetId = 1
     private var heartbeat: ScheduledExecutorService? = null
 
     fun connect(room: String) {
-        disconnect()
-        roomCode = room.trim().uppercase()
-        if (roomCode.isEmpty()) return
+        val target = room.trim().uppercase()
+        if (target.isEmpty()) return
+
+        stopHeartbeat()
+        val mySeq = connSeq.incrementAndGet()
+        val old = ws
+        ws = null
+        old?.close(1000, "reconnect")
+
+        roomCode = target
 
         val req = Request.Builder()
             .url("wss://broker.emqx.io:8084/mqtt")
@@ -33,25 +42,25 @@ class MqttRelayClient(
 
         ws = client.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                if (webSocket !== ws) return
+                if (connSeq.get() != mySeq) return
                 val clientId = "abs_apk_${System.currentTimeMillis() % 100000}"
                 webSocket.send(buildConnectPacket(clientId))
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                if (webSocket !== ws) return
-                parseIncomingPackets(bytes.toByteArray(), webSocket)
+                if (connSeq.get() != mySeq) return
+                parseIncomingPackets(bytes.toByteArray(), webSocket, target)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                if (webSocket !== ws) return
+                if (connSeq.get() != mySeq) return
                 stopHeartbeat()
                 ws = null
                 onDisconnected("Chưa kết nối")
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                if (webSocket !== ws) return
+                if (connSeq.get() != mySeq) return
                 stopHeartbeat()
                 ws = null
                 onDisconnected("Chưa kết nối")
@@ -59,18 +68,15 @@ class MqttRelayClient(
         })
     }
 
-    fun publishHello() {
-        val json = """{"type":"phone_hello","ts":${System.currentTimeMillis()}}"""
-        publish("bioscan11/v2/$roomCode/to_tv", json)
-    }
-
     fun publishScan(id: Int, answer: String) {
+        val socket = ws ?: return
+        val room = roomCode
+        if (room.isEmpty()) return
         val json = """{"type":"scan","id":$id,"answer":"$answer","ts":${System.currentTimeMillis()}}"""
-        publish("bioscan11/v2/$roomCode/to_tv", json)
+        publishOn(socket, "bioscan11/v2/$room/to_tv", json)
     }
 
-    private fun publish(topic: String, payload: String) {
-        val socket = ws ?: return
+    private fun publishOn(socket: WebSocket, topic: String, payload: String) {
         val tBytes = topic.toByteArray(Charsets.UTF_8)
         val pBytes = payload.toByteArray(Charsets.UTF_8)
         val body = ByteArrayOutputStream()
@@ -80,17 +86,18 @@ class MqttRelayClient(
     }
 
     fun disconnect() {
+        connSeq.incrementAndGet()
         stopHeartbeat()
         val old = ws
         ws = null
         old?.close(1000, "bye")
     }
 
-    private fun startHeartbeat() {
+    private fun startHeartbeat(socket: WebSocket) {
         stopHeartbeat()
         heartbeat = Executors.newSingleThreadScheduledExecutor()
         heartbeat?.scheduleAtFixedRate({
-            ws?.send(byteArrayOf(0xC0.toByte(), 0x00).toByteString())
+            socket.send(byteArrayOf(0xC0.toByte(), 0x00).toByteString())
         }, 25, 25, TimeUnit.SECONDS)
     }
 
@@ -99,7 +106,7 @@ class MqttRelayClient(
         heartbeat = null
     }
 
-    private fun parseIncomingPackets(data: ByteArray, webSocket: WebSocket) {
+    private fun parseIncomingPackets(data: ByteArray, webSocket: WebSocket, room: String) {
         var pos = 0
         while (pos < data.size) {
             val header = data[pos++].toInt() and 0xFF
@@ -114,9 +121,10 @@ class MqttRelayClient(
             if (pos + len > data.size) break
             val type = header ushr 4
             if (type == 2) { // CONNACK
-                webSocket.send(buildSubscribePacket("bioscan11/v2/$roomCode/to_phone"))
-                startHeartbeat()
-                publishHello()
+                webSocket.send(buildSubscribePacket("bioscan11/v2/$room/to_phone"))
+                startHeartbeat(webSocket)
+                val hello = """{"type":"phone_hello","ts":${System.currentTimeMillis()}}"""
+                publishOn(webSocket, "bioscan11/v2/$room/to_tv", hello)
                 onConnected()
             } else if (type == 3) { // PUBLISH
                 val tLen = ((data[pos].toInt() and 0xFF) shl 8) or (data[pos + 1].toInt() and 0xFF)

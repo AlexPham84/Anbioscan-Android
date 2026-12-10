@@ -6,19 +6,24 @@ import android.media.AudioManager
 import android.media.ToneGenerator
 import android.net.Uri
 import android.os.Bundle
+import android.text.InputType
 import android.util.Size
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.widget.EditText
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.OptIn
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.core.*
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.content.ContextCompat
-import com.google.zxing.*
-import com.google.zxing.common.GlobalHistogramBinarizer
-import com.google.zxing.common.HybridBinarizer
+import com.google.mlkit.vision.barcode.BarcodeScannerOptions
+import com.google.mlkit.vision.barcode.BarcodeScanning
+import com.google.mlkit.vision.barcode.common.Barcode
+import com.google.mlkit.vision.common.InputImage
 import vn.anbioscan.scanner.databinding.ActivityMainBinding
 import java.util.concurrent.Executors
 
@@ -28,14 +33,11 @@ class MainActivity : AppCompatActivity() {
     private val detector = ArUcoDetector()
     private val cameraExecutor = Executors.newSingleThreadExecutor()
     private val tone = ToneGenerator(AudioManager.STREAM_MUSIC, 75)
-    private val qrReader = MultiFormatReader().apply {
-        setHints(
-            mapOf(
-                DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
-                DecodeHintType.TRY_HARDER to true
-            )
-        )
-    }
+    private val qrScanner = BarcodeScanning.getClient(
+        BarcodeScannerOptions.Builder()
+            .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
+            .build()
+    )
 
     private var camera: Camera? = null
     @Volatile private var activeRoom: String = ""
@@ -45,10 +47,9 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var connectStartedMs: Long = 0L
     @Volatile private var qrCooldownUntilMs: Long = 0L
     private var frameCounter: Int = 0
-    private var lastQrAttemptMs: Long = 0L
     private val lastSentMap = HashMap<String, Long>()
 
-    // Reusable frame buffers
+    // Reusable frame buffers for ArUco
     private var yBuf = ByteArray(0)
     private var smallBuf = ByteArray(0)
 
@@ -109,6 +110,24 @@ class MainActivity : AppCompatActivity() {
             }
         )
 
+        // Optional hidden fallback: tap status text to enter room code manually if needed
+        binding.tvConnStatus.setOnClickListener {
+            val input = EditText(this).apply {
+                hint = "VD: BIO1234"
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
+                setText(activeRoom.ifEmpty { connectingRoom })
+            }
+            AlertDialog.Builder(this)
+                .setTitle("Nhập mã phòng")
+                .setView(input)
+                .setPositiveButton("Kết nối") { _, _ ->
+                    val code = input.text.toString().trim().uppercase()
+                    if (code.isNotEmpty()) initiateRoomConnect(code)
+                }
+                .setNegativeButton("Hủy", null)
+                .show()
+        }
+
         // Tap preview to focus
         binding.previewView.setOnTouchListener { _, ev ->
             if (ev.action == MotionEvent.ACTION_UP) {
@@ -126,6 +145,25 @@ class MainActivity : AppCompatActivity() {
         } else {
             requestPermission.launch(Manifest.permission.CAMERA)
         }
+    }
+
+    private fun initiateRoomConnect(room: String) {
+        val now = System.currentTimeMillis()
+        if (room.isEmpty()) return
+        if (isConnected && room == activeRoom) return
+        if (isConnecting && room == connectingRoom && (now - connectStartedMs < 6000L)) return
+
+        isConnecting = true
+        connectStartedMs = now
+        connectingRoom = room
+        runOnUiThread {
+            binding.tvRoomCode.text = room
+            binding.tvRoomCode.visibility = View.VISIBLE
+            binding.tvConnStatus.text = "Đang kết nối..."
+            binding.tvConnStatus.setTextColor(0xFFFBBF24.toInt())
+            tone.startTone(ToneGenerator.TONE_PROP_BEEP, 120)
+        }
+        mqtt.connect(room)
     }
 
     private fun startCamera() {
@@ -164,66 +202,6 @@ class MainActivity : AppCompatActivity() {
         return candidate.trim().uppercase()
     }
 
-    private fun decodeQrFromLuminance(data: ByteArray, w: Int, h: Int): String? {
-        val src = PlanarYUVLuminanceSource(data, w, h, 0, 0, w, h, false)
-        try {
-            return qrReader.decodeWithState(BinaryBitmap(HybridBinarizer(src))).text
-        } catch (_: Exception) {
-        } finally {
-            qrReader.reset()
-        }
-        // Fallback: GlobalHistogramBinarizer excels on close-up large QR codes & LCD screens
-        try {
-            return qrReader.decodeWithState(BinaryBitmap(GlobalHistogramBinarizer(src))).text
-        } catch (_: Exception) {
-        } finally {
-            qrReader.reset()
-        }
-        return null
-    }
-
-    private fun tryAutoPairFromQr(
-        small: ByteArray,
-        sw: Int,
-        sh: Int,
-        rawY: ByteArray,
-        rawW: Int,
-        rawH: Int,
-        alsoTryFullRes: Boolean
-    ): Boolean {
-        val now = System.currentTimeMillis()
-        if (now < qrCooldownUntilMs || now - lastQrAttemptMs < 60L) return false
-        lastQrAttemptMs = now
-
-        val text = decodeQrFromLuminance(small, sw, sh)
-            ?: if (alsoTryFullRes) decodeQrFromLuminance(rawY, rawW, rawH) else null
-
-        if (text != null) {
-            val room = extractRoomFromQr(text)
-            if (room.isEmpty()) return false
-            // Guard: never re-trigger connect while already connecting or connected to the same room
-            if (isConnected && room == activeRoom) return false
-            if (isConnecting && room == connectingRoom && (now - connectStartedMs < 6000L)) return true
-
-            isConnecting = true
-            connectStartedMs = now
-            connectingRoom = room
-            runOnUiThread {
-                binding.tvRoomCode.text = room
-                binding.tvRoomCode.visibility = View.VISIBLE
-                binding.tvConnStatus.text = "Đang kết nối..."
-                binding.tvConnStatus.setTextColor(0xFFFBBF24.toInt())
-                tone.startTone(ToneGenerator.TONE_PROP_BEEP, 120)
-            }
-            mqtt.connect(room)
-            return true
-        }
-        return false
-    }
-
-    /**
-     * Single-pass 2x downsample + upright rotation (4x fewer pixels than full-res rotation).
-     */
     private fun downsampleAndRotate2x(
         rawY: ByteArray,
         w: Int,
@@ -283,8 +261,41 @@ class MainActivity : AppCompatActivity() {
         return Triple(out, sw, sh)
     }
 
+    @OptIn(ExperimentalGetImage::class)
     private fun processFrame(image: ImageProxy) {
+        frameCounter++
+        val now = System.currentTimeMillis()
+        val rot = image.imageInfo.rotationDegrees
+
+        // When not connected yet (or every 20th frame to allow switching rooms), use Google ML Kit for instant QR pairing
+        val shouldScanQr = (!isConnected && now >= qrCooldownUntilMs) || (isConnected && frameCounter % 20 == 0 && now >= qrCooldownUntilMs)
+        if (shouldScanQr) {
+            val mediaImage = image.image
+            if (mediaImage != null) {
+                val inputImage = InputImage.fromMediaImage(mediaImage, rot)
+                qrScanner.process(inputImage)
+                    .addOnSuccessListener { barcodes ->
+                        for (bc in barcodes) {
+                            val raw = bc.rawValue ?: continue
+                            val room = extractRoomFromQr(raw)
+                            if (room.isNotEmpty() && room != activeRoom) {
+                                initiateRoomConnect(room)
+                                break
+                            }
+                        }
+                    }
+                    .addOnCompleteListener {
+                        image.close()
+                    }
+                if (!isConnected) {
+                    binding.overlayView.updateDetections(emptyList(), 1, 1)
+                }
+                return
+            }
+        }
+
         try {
+            if (!isConnected) return
             val plane = image.planes[0]
             val w = image.width
             val h = image.height
@@ -303,29 +314,17 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            frameCounter++
-            val rot = image.imageInfo.rotationDegrees
             val (small, sw, sh) = downsampleAndRotate2x(yBytes, w, h, rot)
-
-            if (!isConnected) {
-                if (tryAutoPairFromQr(small, sw, sh, yBytes, w, h, (frameCounter and 1) == 1)) return
-                binding.overlayView.updateDetections(emptyList(), sw, sh)
-                return
-            } else if (frameCounter % 12 == 0) {
-                if (tryAutoPairFromQr(small, sw, sh, yBytes, w, h, false)) return
-            }
-
-            // Alternate adaptive bias (7 / 4) for both crisp paper cards and backlit LCD screens
             val bias = if ((frameCounter and 1) == 0) 7 else 4
             val found = detector.detectHybrid(small, sw, sh, yBytes, w, h, rot, 2, bias)
             binding.overlayView.updateDetections(found, sw, sh)
 
-            val now = System.currentTimeMillis()
+            val ts = System.currentTimeMillis()
             for (c in found) {
                 val key = "${c.id}_${c.answer}"
                 val prev = lastSentMap[key] ?: 0L
-                if (now - prev > 1200L) {
-                    lastSentMap[key] = now
+                if (ts - prev > 1200L) {
+                    lastSentMap[key] = ts
                     mqtt.publishScan(c.id, c.answer)
                     tone.startTone(ToneGenerator.TONE_PROP_BEEP, 60)
                 }
@@ -338,6 +337,7 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         mqtt.disconnect()
+        qrScanner.close()
         cameraExecutor.shutdown()
         tone.release()
     }
